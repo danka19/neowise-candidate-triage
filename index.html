@@ -8,29 +8,29 @@
     body { max-width: 40rem; margin: 2rem auto; padding: 0 1rem; font: 1rem/1.5 system-ui, sans-serif; }
     textarea { box-sizing: border-box; display: block; width: 100%; margin: .5rem 0; padding: .5rem; font: inherit; }
     button { padding: .4rem .8rem; font: inherit; }
-    pre { white-space: pre-wrap; }
+    #status { margin-top: 1rem; }
+    #result { margin-top: 1rem; padding: 1rem; background: #f4f6f8; border-radius: .4rem; }
+    #draft { white-space: pre-wrap; overflow-wrap: anywhere; }
+    #status[data-state="manual_review"], #status[data-state="invalid_input"] { color: #893b12; }
   </style>
 </head>
 <body>
   <h1>Входящие заявки</h1>
+  <p>Получите черновик ответа. Проверьте его перед отправкой клиенту.</p>
   <form>
     <label for="message">Текст заявки</label>
     <textarea id="message" rows="4"></textarea>
     <button type="submit">Разобрать заявку</button>
   </form>
-  <pre id="result" aria-live="polite"></pre>
+  <p id="status" role="status" aria-live="polite"></p>
+  <section id="result" aria-label="Результат разбора" hidden>
+    <p><strong>Тема:</strong> <span id="topic"></span></p>
+    <p><strong>Черновик ответа:</strong></p>
+    <p id="draft"></p>
+  </section>
   <script type="module">
-    const form = document.querySelector("form");
-    const result = document.querySelector("#result");
-    form.addEventListener("submit", async (event) => {
-      event.preventDefault();
-      const reply = await fetch("/api/triage", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ text: document.querySelector("#message").value }),
-      });
-      result.textContent = JSON.stringify(await reply.json(), null, 2);
-    });
+    import { bindTriageForm } from "./triage-ui.mjs";
+    bindTriageForm(document);
   </script>
 </body>
 </html>
