@@ -46,6 +46,8 @@ export function bindTriageForm(document, fetchImpl = globalThis.fetch) {
 
       if (reply.status === 400 && data?.status === "invalid_input") {
         showStatus("invalid_input", "Введите корректный текст заявки.");
+      } else if (reply.status === 413 && data?.status === "payload_too_large") {
+        showStatus("invalid_input", "Текст заявки слишком длинный. Сократите его и попробуйте снова.");
       } else if (reply.ok && data?.status === "ready" && TOPIC_LABELS.has(data.topic)
         && typeof data.draft === "string" && data.draft.trim()) {
         topic.textContent = TOPIC_LABELS.get(data.topic);

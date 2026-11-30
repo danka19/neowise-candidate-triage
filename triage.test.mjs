@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
+import { request as httpRequest } from "node:http";
 import { performance } from "node:perf_hooks";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
@@ -9,15 +10,19 @@ import { bindTriageForm } from "./triage-ui.mjs";
 const MANUAL = { status: "manual_review", topic: null, draft: null };
 const DRAFT = "Спасибо за обращение. Уточним детали заявки.";
 
-async function startServer(t, provider) {
-  const server = createTriageServer(provider);
+async function startHttpServer(t, provider, options) {
+  const server = createTriageServer(provider, options);
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
   t.after(() => new Promise((resolve) => {
     server.close(resolve);
     server.closeAllConnections();
   }));
-  const base = `http://127.0.0.1:${server.address().port}`;
+  return `http://127.0.0.1:${server.address().port}`;
+}
+
+async function startServer(t, provider, options) {
+  const base = await startHttpServer(t, provider, options);
   return async (body) => {
     const response = await fetch(base + "/api/triage", {
       method: "POST",
@@ -110,6 +115,149 @@ test("API: a fast provider succeeds, a valid result after the 300 ms deadline is
   assert.equal(signals[1].aborted, true);
 });
 
+test("HTTP: correct routes, methods, media type and cache policy", async (t) => {
+  const base = await startHttpServer(t);
+  const unknown = await fetch(base + "/missing");
+  assert.equal(unknown.status, 404);
+  assert.deepEqual(await unknown.json(), { status: "not_found" });
+  const wrongMethod = await fetch(base + "/api/triage");
+  assert.equal(wrongMethod.status, 405);
+  assert.equal(wrongMethod.headers.get("allow"), "POST");
+  assert.deepEqual(await wrongMethod.json(), { status: "method_not_allowed" });
+  const head = await fetch(base + "/", { method: "HEAD" });
+  assert.equal(head.status, 200);
+  assert.match(head.headers.get("content-type"), /text\/html/);
+  assert.equal(await head.text(), "");
+  const valid = await fetch(base + "/api/triage?source=ui", {
+    method: "POST", headers: { "Content-Type": "application/json; charset=utf-8" },
+    body: '{"text":"Доставка"}',
+  });
+  assert.equal(valid.status, 200);
+  assert.equal(valid.headers.get("cache-control"), "no-store");
+  assert.match(valid.headers.get("content-type"), /application\/json/);
+  assert.equal((await valid.json()).status, "ready");
+  const wrongType = await fetch(base + "/api/triage", {
+    method: "POST", headers: { "Content-Type": "text/plain" }, body: '{"text":"test"}',
+  });
+  assert.equal(wrongType.status, 415);
+  assert.deepEqual(await wrongType.json(), { status: "unsupported_media_type" });
+});
+
+test("API: byte limit applies to fixed-length and streamed input", async (t) => {
+  let calls = 0;
+  const base = await startHttpServer(t, async () => {
+    calls++;
+    return JSON.stringify({ topic: "other", draft: "ok" });
+  });
+  const makeBody = (bytes) => JSON.stringify({ text: "a".repeat(bytes - 11) });
+  const exact = makeBody(64 * 1024);
+  assert.equal(Buffer.byteLength(exact), 64 * 1024);
+  const good = await fetch(base + "/api/triage", {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: exact,
+  });
+  assert.equal(good.status, 200);
+  assert.equal((await good.json()).status, "ready");
+  const tooLong = makeBody(64 * 1024 + 1);
+  const fixed = await fetch(base + "/api/triage", {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: tooLong,
+  });
+  assert.equal(fixed.status, 413);
+  assert.deepEqual(await fixed.json(), { status: "payload_too_large" });
+  const stream = new ReadableStream({ start(controller) {
+    controller.enqueue(Buffer.from(tooLong.slice(0, 32 * 1024)));
+    controller.enqueue(Buffer.from(tooLong.slice(32 * 1024)));
+    controller.close();
+  } });
+  const streamed = await fetch(base + "/api/triage", {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: stream, duplex: "half",
+  });
+  assert.equal(streamed.status, 413);
+  assert.deepEqual(await streamed.json(), { status: "payload_too_large" });
+  assert.equal(calls, 1);
+});
+
+test("API: incomplete request body has a finite deadline", { timeout: 2000 }, async (t) => {
+  let calls = 0;
+  const base = await startHttpServer(t, async () => { calls++; }, { bodyTimeoutMs: 80 });
+  const reply = await new Promise((resolve, reject) => {
+    const req = httpRequest(base + "/api/triage", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+    }, async (res) => {
+      const chunks = [];
+      for await (const chunk of res) chunks.push(chunk);
+      resolve({ code: res.statusCode, body: JSON.parse(Buffer.concat(chunks).toString("utf8")) });
+    });
+    req.on("error", reject);
+    t.after(() => req.destroy());
+    req.write('{"text":'); // Simulate an interrupted/slow upload, not a complete JSON request.
+  });
+  assert.deepEqual(reply, { code: 408, body: { status: "request_timeout" } });
+  assert.equal(calls, 0);
+});
+
+test("API: input is trimmed once and invalid encoding never reaches the provider", async (t) => {
+  const texts = [];
+  const post = await startServer(t, async (text) => {
+    texts.push(text);
+    return JSON.stringify({ topic: "other", draft: "ok" });
+  });
+  assert.equal((await post(JSON.stringify({ text: "  пример \n" }))).body.status, "ready");
+  const malformed = Buffer.concat([Buffer.from('{"text":"'), Buffer.from([0xff]), Buffer.from('"}')]);
+  assert.deepEqual(await post(malformed), { code: 400, body: { status: "invalid_input" } });
+  assert.deepEqual(texts, ["пример"]);
+});
+
+test("API: provider output must be a JSON string and failures do not escape the contract", async (t) => {
+  const outputs = [undefined, Buffer.from('{"topic":"other","draft":"ok"}'), { topic: "other", draft: "ok" }];
+  let index = 0;
+  const post = await startServer(t, () => {
+    if (index === outputs.length) throw new Error("provider synchronous error");
+    return outputs[index++];
+  });
+  for (let i = 0; i <= outputs.length; i++) {
+    assert.deepEqual(await post('{"text":"test"}'), { code: 200, body: MANUAL });
+  }
+});
+
+test("API: cancelled requests signal the model and a separate request still succeeds", { timeout: 2000 }, async (t) => {
+  let notifyStarted;
+  let notifyCancelled;
+  const started = new Promise(resolve => { notifyStarted = resolve; });
+  const cancelled = new Promise(resolve => { notifyCancelled = resolve; });
+  const base = await startHttpServer(t, (text, { signal }) => {
+    if (text === "cancel") return new Promise((_, reject) => {
+      signal.addEventListener("abort", () => { notifyCancelled(); reject(new Error("aborted")); }, { once: true });
+      notifyStarted();
+    });
+    return JSON.stringify({ topic: "other", draft: "ok" });
+  });
+  const controller = new AbortController();
+  const headers = { "Content-Type": "application/json" };
+  const pending = fetch(base + "/api/triage", { method: "POST", headers, body: '{"text":"cancel"}', signal: controller.signal });
+  const rejected = assert.rejects(pending, { name: "AbortError" });
+  await started;
+  controller.abort();
+  await rejected;
+  await Promise.race([cancelled, delay(250).then(() => assert.fail("client cancellation was not propagated promptly"))]);
+  const next = await fetch(base + "/api/triage", { method: "POST", headers, body: '{"text":"next"}' });
+  assert.deepEqual(await next.json(), { status: "ready", topic: "other", draft: "ok" });
+});
+
+test("API: concurrent calls are isolated and late rejections are handled", async (t) => {
+  let fastSignal;
+  const post = await startServer(t, async (text, { signal }) => {
+    if (text === "late") { await delay(420); throw new Error("late provider failure"); }
+    fastSignal = signal;
+    return JSON.stringify({ topic: "other", draft: text });
+  });
+  const [slow, fast] = await Promise.all([post('{"text":"late"}'), post('{"text":"fast"}')]);
+  assert.deepEqual(slow, { code: 200, body: MANUAL });
+  assert.deepEqual(fast, { code: 200, body: { status: "ready", topic: "other", draft: "fast" } });
+  await delay(160);
+  assert.equal(fastSignal.aborted, false);
+  assert.equal((await post('{"text":"again"}')).body.draft, "again");
+});
+
 // Minimal DOM double: exercise the exact browser controller without dependencies.
 function uiHarness(fetchImpl) {
   let submit;
@@ -166,6 +314,7 @@ test("UI: transport, HTTP and malformed payload errors clear the previous draft"
     [async () => response({ status: "ready", topic: "refund", draft: "text" }), "manual_review"],
     [async () => response({ status: "ready", topic: "other", draft: "   " }), "manual_review"],
     [async () => response({ status: "invalid_input" }, 400), "invalid_input"],
+    [async () => response({ status: "payload_too_large" }, 413), "invalid_input"],
   ]) {
     let first = true;
     const { elements: el, send } = uiHarness(async (...args) => {
