@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { once } from "node:events";
 import { performance } from "node:perf_hooks";
 import { test } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { createTriageServer } from "./server.mjs";
 import { bindTriageForm } from "./triage-ui.mjs";
 
@@ -94,6 +95,21 @@ test("API: timeout aborts provider even when it ignores the signal", async (t) =
   assert.ok(performance.now() - started < 900);
 });
 
+test("API: a fast provider succeeds, a valid result after the 300 ms deadline is ignored", async (t) => {
+  const signals = [];
+  const post = await startServer(t, async (text, { signal }) => {
+    signals.push(signal);
+    await delay(text === "fast" ? 100 : 425);
+    return JSON.stringify({ topic: "other", draft: DRAFT });
+  });
+  assert.deepEqual(await post('{"text":"fast"}'), {
+    code: 200, body: { status: "ready", topic: "other", draft: DRAFT },
+  });
+  assert.equal(signals[0].aborted, false);
+  assert.deepEqual(await post('{"text":"slow"}'), { code: 200, body: MANUAL });
+  assert.equal(signals[1].aborted, true);
+});
+
 // Minimal DOM double: exercise the exact browser controller without dependencies.
 function uiHarness(fetchImpl) {
   let submit;
@@ -140,15 +156,29 @@ test("UI: whitespace is not submitted and clears any previous draft", async () =
   assert.equal(el["#result"].hidden, true);
 });
 
-test("UI: transport and invalid JSON errors show manual review", async () => {
-  for (const fetchImpl of [
-    async () => { throw new Error("offline"); },
-    async () => ({ ok: true, status: 200, json: async () => { throw new Error("invalid JSON"); } }),
+test("UI: transport, HTTP and malformed payload errors clear the previous draft", async () => {
+  for (const [fetchImpl, expectedState] of [
+    [async () => { throw new Error("offline"); }, "manual_review"],
+    [async () => ({ ok: true, status: 200, json: async () => { throw new Error("invalid JSON"); } }), "manual_review"],
+    [async () => response({ status: "server_error" }, 500), "manual_review"],
+    [async () => response({ status: "ready", topic: "other", draft: "text" }, 500), "manual_review"],
+    [async () => response({ status: "unknown", topic: "other", draft: "text" }), "manual_review"],
+    [async () => response({ status: "ready", topic: "refund", draft: "text" }), "manual_review"],
+    [async () => response({ status: "ready", topic: "other", draft: "   " }), "manual_review"],
+    [async () => response({ status: "invalid_input" }, 400), "invalid_input"],
   ]) {
-    const { elements: el, send } = uiHarness(fetchImpl);
+    let first = true;
+    const { elements: el, send } = uiHarness(async (...args) => {
+      if (first) { first = false; return ready(); }
+      return fetchImpl(...args);
+    });
+    await send("valid");
+    assert.equal(el["#draft"].textContent, DRAFT);
     await send("test");
-    assert.equal(el["#status"].dataset.state, "manual_review");
+    assert.equal(el["#status"].dataset.state, expectedState);
+    assert.equal(el["#topic"].textContent, "");
     assert.equal(el["#draft"].textContent, "");
+    assert.equal(el["#result"].hidden, true);
   }
 });
 
@@ -170,4 +200,27 @@ test("UI: the latest response wins when responses arrive out of order", async ()
   await third;
   assert.equal(el["#draft"].textContent, "");
   assert.equal(el["#status"].dataset.state, "manual_review");
+});
+
+test("UI: stale transport errors and answers cannot overwrite a newer submit", async () => {
+  const pending = [];
+  const { elements: el, send } = uiHarness(() => new Promise((resolve, reject) => {
+    pending.push({ resolve, reject });
+  }));
+  const old = send("first");
+  const fresh = send("second");
+  pending[1].resolve(ready("fresh"));
+  await fresh;
+  pending[0].reject(new Error("late network error"));
+  await old;
+  assert.equal(el["#status"].dataset.state, "ready");
+  assert.equal(el["#draft"].textContent, "fresh");
+
+  const beforeBlank = send("third");
+  await send("  ");
+  pending[2].resolve(ready("stale"));
+  await beforeBlank;
+  assert.equal(el["#status"].dataset.state, "invalid_input");
+  assert.equal(el["#draft"].textContent, "");
+  assert.equal(el["#result"].hidden, true);
 });
